@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Gesture Controlled Car Game</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    <style>
+        body {
+            margin: 0;
+            padding: 20px;
+            background: linear-gradient(to bottom, #87CEEB, #E0F7FA);
+            font-family: Arial, sans-serif;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+        }
+        #container {
+            display: flex;
+            gap: 20px;
+            max-width: 1200px;
+        }
+        #video {
+            width: 640px;
+            height: 480px;
+            border: 2px solid #333;
+            background: black;
+        }
+        #gameCanvas {
+            width: 640px;
+            height: 480px;
+            border: 2px solid #333;
+            background: linear-gradient(to bottom, #87CEEB 0%, #E0F7FA 60%, #555 60%, #333 100%);
+            position: relative;
+        }
+        #ui {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            color: white;
+            font-size: 24px;
+            font-weight: bold;
+            text-shadow: 2px 2px 4px rgba(0,0,0,0.5);
+            z-index: 10;
+        }
+        #gameOver {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            background: rgba(0,0,0,0.8);
+            color: white;
+            padding: 20px;
+            border-radius: 10px;
+            text-align: center;
+            display: none;
+            z-index: 20;
+        }
+        #restartBtn {
+            background: #4CAF50;
+            color: white;
+            border: none;
+            padding: 10px 20px;
+            font-size: 18px;
+            border-radius: 5px;
+            cursor: pointer;
+            margin-top: 10px;
+        }
+        #restartBtn:hover {
+            background: #45a049;
+        }
+        #instructions {
+            margin-top: 20px;
+            text-align: center;
+            max-width: 640px;
+        }
+    </style>
+</head>
+<body>
+    <div id="container">
+        <video id="video" autoplay playsinline></video>
+        <canvas id="gameCanvas" width="640" height="480"></canvas>
+    </div>
+    <div id="instructions">
+        <p><strong>Controls:</strong> Move hand left/right to steer, Open palm to accelerate/jump, Closed fist to brake.</p>
+        <p style="color:#1976D2; font-weight:bold;">Created by Abdul Kareem Ajmal</p>
+    </div>
+    <div id="gameOver">
+        <h2>Game Over!</h2>
+        <p>Final Score: <span id="finalScore">0</span></p>
+        <button id="restartBtn">Restart</button>
+    </div>
+
+    <script>
+        const videoElement = document.getElementById('video');
+        const canvasElement = document.getElementById('gameCanvas');
+        const canvasCtx = canvasElement.getContext('2d');
+        const gameOverElement = document.getElementById('gameOver');
+        const finalScoreElement = document.getElementById('finalScore');
+        const restartBtn = document.getElementById('restartBtn');
+
+        // Game state
+        let score = 0;
+        let gameRunning = true;
+        let handX = 320; // Normalized x position (0-1 * canvas.width)
+        let carY = 400;
+        let carVelY = 0;
+        let carX = 320;
+        let gravity = 0.5;
+        let jumpPower = -12;
+        let isJumping = false;
+        let isStopped = false;
+        let obstacles = [];
+        let obstacleTimer = 0;
+        let roadOffset = 0;
+        let audioCtx;
+
+        // Initialize audio context
+        function initAudio() {
+            audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        }
+
+        function playJumpSound() {
+            if (!audioCtx) return;
+            const oscillator = audioCtx.createOscillator();
+            const gainNode = audioCtx.createGain();
+            oscillator.connect(gainNode);
+            gainNode.connect(audioCtx.destination);
+            oscillator.frequency.setValueAtTime(800, audioCtx.currentTime);
+            oscillator.frequency.exponentialRampToValueAtTime(400, audioCtx.currentTime + 0.1);
+            gainNode.gain.setValueAtTime(0.3, audioCtx.currentTime);
+            gainNode.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.1);
+            oscillator.start(audioCtx.currentTime);
+            oscillator.stop(audioCtx.currentTime + 0.1);
+        }
+
+        function playHitSound() {
+            if (!audioCtx) return;
+            const oscillator = audioCtx.createOscillator();
+            const gainNode = audioCtx.createGain();
+            oscillator.connect(gainNode);
+            gainNode.connect(audioCtx.destination);
+            oscillator.frequency.setValueAtTime(200, audioCtx.currentTime);
+            oscillator.frequency.exponentialRampToValueAtTime(100, audioCtx.currentTime + 0.2);
+            gainNode.gain.setValueAtTime(0.2, audioCtx.currentTime);
+            gainNode.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.2);
+            oscillator.start(audioCtx.currentTime);
+            oscillator.stop(audioCtx.currentTime + 0.2);
+        }
+
+        // MediaPipe Hands setup
+        const hands = new Hands({
+            locateFile: (file) => {
+                return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+            }
+        });
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.7,
+            minTrackingConfidence: 0.5
+        });
+        hands.onResults(onResults);
+
+        const camera = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 640,
+            height: 480
+        });
+        camera.start();
+
+        function onResults(results) {
+            if (!gameRunning) return;
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const landmarks = results.multiHandLandmarks[0];
+                
+                // Get wrist x position (landmark 0)
+                handX = landmarks[0].x * canvasElement.width;
+                
+                // Detect gesture: open palm vs closed fist
+                let fingerTips = [4, 8, 12, 16, 20]; // thumb, index, middle, ring, pinky tips
+                let fingerPips = [2, 5, 9, 13, 17]; // corresponding PIP joints
+                let openFingers = 0;
+                
+                for (let i = 0; i < 5; i++) {
+                    if (landmarks[fingerTips[i]].y < landmarks[fingerPips[i]].y) {
+                        openFingers++;
+                    }
+                }
+                
+                isStopped = openFingers <= 2; // Closed fist if few fingers open
+                if (!isStopped && !isJumping && carY >= 400) {
+                    // Jump on open palm
+                    carVelY = jumpPower;
+                    isJumping = true;
+                    playJumpSound();
+                }
+            }
+        }
+
+        function updateGame() {
+            if (!gameRunning) return;
+
+            if (!isStopped) {
+                // Smoothly follow hand X
+                carX += (handX - carX) * 0.1;
+                
+                // Clamp to road bounds
+                if (carX < 40) carX = 40;
+                if (carX > canvasElement.width - 40) carX = canvasElement.width - 40;
+            }
+
+            // Physics
+            if (!isStopped) {
+                carVelY += gravity;
+                carY += carVelY;
+                
+                if (carY >= 400) {
+                    carY = 400;
+                    carVelY = 0;
+                    isJumping = false;
+                }
+            }
+
+            // Road animation
+            roadOffset -= 3;
+            if (roadOffset <= -40) roadOffset = 0;
+
+            // Spawn obstacles
+            obstacleTimer++;
+            if (obstacleTimer > 120) { // Every ~2 seconds at 60fps
+                obstacles.push({
+                    x: canvasElement.width,
+                    y: 400 + Math.random() * 30,
+                    width: 40,
+                    height: 40 + Math.random() * 20
+                });
+                obstacleTimer = 0;
+            }
+
+            // Update obstacles
+            for (let i = obstacles.length - 1; i >= 0; i--) {
+                obstacles[i].x -= 4;
+                if (obstacles[i].x < -50) {
+                    obstacles.splice(i, 1);
+                    score += 10;
+                    continue;
+                }
+                
+                // Collision detection
+                if (carX > obstacles[i].x - 30 && 
+                    carX < obstacles[i].x + obstacles[i].width + 30 &&
+                    carY > obstacles[i].y - 30 &&
+                    carY < obstacles[i].y + obstacles[i].height) {
+                    gameOver();
+                    playHitSound();
+                    return;
+                }
+            }
+        }
+
+        function drawCar(x, y) {
+            const ctx = canvasCtx;
+            // Car body
+            ctx.fillStyle = isStopped ? '#888' : '#D32F2F';
+            ctx.fillRect(x - 30, y - 20, 60, 25);
+            // Car roof
+            ctx.fillStyle = isStopped ? '#999' : '#B71C1C';
+            ctx.fillRect(x - 20, y - 35, 40, 15);
+            // Windows
+            ctx.fillStyle = '#87CEEB';
+            ctx.fillRect(x - 18, y - 33, 36, 10);
+            // Wheels
+            ctx.fillStyle = '#212121';
+            ctx.beginPath();
+            ctx.arc(x - 20, y + 5, 10, 0, Math.PI * 2);
+            ctx.arc(x + 20, y + 5, 10, 0, Math.PI * 2);
+            ctx.fill();
+            // Rims
+            ctx.fillStyle = '#B0BEC5';
+            ctx.beginPath();
+            ctx.arc(x - 20, y + 5, 4, 0, Math.PI * 2);
+            ctx.arc(x + 20, y + 5, 4, 0, Math.PI * 2);
+            ctx.fill();
+            // Headlights
+            ctx.fillStyle = '#FFEB3B';
+            ctx.beginPath();
+            ctx.arc(x - 28, y - 10, 4, 0, Math.PI * 2);
+            ctx.arc(x + 28, y - 10, 4, 0, Math.PI * 2);
+            ctx.fill();
+        }
+
+        function drawGame() {
+            // Clear canvas
+            canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+
+            // Draw sky
+            canvasCtx.fillStyle = '#87CEEB';
+            canvasCtx.fillRect(0, 0, canvasElement.width, 288);
+            // Draw clouds
+            canvasCtx.fillStyle = 'rgba(255,255,255,0.8)';
+            drawCloud(100, 80, 40);
+            drawCloud(300, 50, 50);
+            drawCloud(500, 100, 35);
+            drawCloud(600, 60, 45);
+
+            // Draw road
+            canvasCtx.fillStyle = '#555';
+            canvasCtx.fillRect(0, 288, canvasElement.width, 192);
+            // Road markings
+            canvasCtx.fillStyle = '#FFF';
+            for (let i = roadOffset; i < canvasElement.width; i += 80) {
+                canvasCtx.fillRect(i, 380, 40, 8);
+            }
+
+            // Draw obstacles (traffic cones)
+            for (let obs of obstacles) {
+                drawCone(obs.x, obs.y);
+            }
+
+            // Draw car
+            drawCar(carX, carY);
+
+            // Draw UI
+            canvasCtx.fillStyle = 'white';
+            canvasCtx.font = 'bold 28px Arial';
+            canvasCtx.textAlign = 'left';
+            canvasCtx.fillText(`Score: ${score}`, 10, 35);
+            canvasCtx.fillText(`Hand X: ${Math.round(handX)}`, 10, 70);
+            canvasCtx.fillText(isStopped ? 'BRAKING' : 'DRIVING', 10, 105);
+
+            // Draw creator credit on canvas
+            canvasCtx.fillStyle = 'rgba(255,255,255,0.7)';
+            canvasCtx.font = 'bold 14px Arial';
+            canvasCtx.textAlign = 'right';
+            canvasCtx.fillText('Created by Abdul Kareem Ajmal', canvasElement.width - 10, canvasElement.height - 10);
+            canvasCtx.textAlign = 'left';
+        }
+
+        function drawCloud(x, y, size) {
+            const ctx = canvasCtx;
+            ctx.beginPath();
+            ctx.arc(x, y, size, 0, Math.PI * 2);
+            ctx.arc(x + size * 0.6, y - size * 0.3, size * 0.8, 0, Math.PI * 2);
+            ctx.arc(x - size * 0.6, y - size * 0.3, size * 0.8, 0, Math.PI * 2);
+            ctx.arc(x + size * 0.3, y + size * 0.3, size * 0.7, 0, Math.PI * 2);
+            ctx.arc(x - size * 0.3, y + size * 0.3, size * 0.7, 0, Math.PI * 2);
+            ctx.fill();
+        }
+
+        function drawCone(x, y) {
+            const ctx = canvasCtx;
+            // Base
+            ctx.fillStyle = '#FF6F00';
+            ctx.beginPath();
+            ctx.moveTo(x - 15, y + 40);
+            ctx.lineTo(x + 15, y + 40);
+            ctx.lineTo(x, y);
+            ctx.closePath();
+            ctx.fill();
+            // Stripes
+            ctx.fillStyle = '#FFF';
+            ctx.beginPath();
+            ctx.moveTo(x - 10, y + 28);
+            ctx.lineTo(x + 10, y + 28);
+            ctx.lineTo(x + 5, y + 15);
+            ctx.lineTo(x - 5, y + 15);
+            ctx.closePath();
+            ctx.fill();
+        }
+
+        function gameLoop() {
+            updateGame();
+            drawGame();
+            requestAnimationFrame(gameLoop);
+        }
+
+        function gameOver() {
+            gameRunning = false;
+            finalScoreElement.textContent = score;
+            gameOverElement.style.display = 'block';
+        }
+
+        // Event listeners
+        restartBtn.addEventListener('click', () => {
+            score = 0;
+            gameRunning = true;
+            handX = 320;
+            carX = 320;
+            carY = 400;
+            carVelY = 0;
+            isJumping = false;
+            isStopped = false;
+            obstacles = [];
+            obstacleTimer = 0;
+            gameOverElement.style.display = 'none';
+        });
+
+        // Start game
+        initAudio();
+        gameLoop();
+    </script>
+</body>
+</html>
+
